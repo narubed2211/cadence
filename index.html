@@ -687,7 +687,7 @@ const FEELINGS = [['weak', '😮‍💨'], ['target', '🎯'], ['energetic', '�
 const SLOTS = ['any', 'morning', 'afternoon', 'evening'];
 let DB = normalize(lsGet(KEY, null));
 let saveTimer = 0;
-function emptyDB() { return { v: 1, habits: [], logs: {}, workouts: [], meals: [], goalKcal: 2000 }; }
+function emptyDB() { return { v: 1, habits: [], logs: {}, workouts: [], meals: [], body: [], goalKcal: 2000 }; }
 function normalize(d) {
   const o = emptyDB(); if (!d || typeof d !== 'object') return o;
   (Array.isArray(d.habits) ? d.habits : []).forEach((h, i) => {
@@ -712,6 +712,12 @@ function normalize(d) {
     const k = Math.round(Number(m.kcal)); if (!(k >= 0 && k <= 20000)) return;
     o.meals.push({ id: m.id, date: m.date, meal: ['breakfast', 'lunch', 'dinner', 'snack'].includes(m.meal) ? m.meal : 'snack', name: String(m.name).trim().slice(0, 80), kcal: k, ts: Number.isFinite(m.ts) ? m.ts : Date.now() });
   });
+  (Array.isArray(d.body) ? d.body : []).forEach(b => {
+    if (!b || !/^\d{4}-\d{2}-\d{2}$/.test(b.date)) return;
+    const kg = Math.round(Number(b.kg) * 10) / 10; if (!(kg >= 25 && kg <= 250)) return;
+    if (!o.body.some(x => x.date === b.date)) o.body.push({ date: b.date, kg });
+  });
+  o.body.sort((a, b) => a.date.localeCompare(b.date));
   o.goalKcal = Number.isFinite(d.goalKcal) && d.goalKcal >= 500 && d.goalKcal <= 10000 ? Math.round(d.goalKcal) : 2000;
   return o;
 }
@@ -860,13 +866,14 @@ function exportJSON() {
 function parseImport(text) {
   let j; try { j = JSON.parse(text); } catch (e) { return null; }
   const d = j && j.app === 'cadence' && j.data ? j.data : (j && Array.isArray(j.habits) ? j : null); if (!d) return null;
-  const n = normalize(d); return n.habits.length || n.workouts.length || n.meals.length || Object.keys(n.logs).length ? n : null;
+  const n = normalize(d); return n.habits.length || n.workouts.length || n.meals.length || n.body.length || Object.keys(n.logs).length ? n : null;
 }
 function mergeDB(n) {
   const ids = new Set(DB.habits.map(h => h.id)); n.habits.forEach(h => { if (!ids.has(h.id)) { h.order = DB.habits.length; DB.habits.push(h); } });
   Object.keys(n.logs).forEach(k => { const cur = DB.logs[k] || (DB.logs[k] = []); n.logs[k].forEach(id => { if (!cur.includes(id)) cur.push(id); }); });
   const wid = new Set(DB.workouts.map(w => w.id)); n.workouts.forEach(w => { if (!wid.has(w.id)) DB.workouts.push(w); });
   const mid = new Set(DB.meals.map(m => m.id)); n.meals.forEach(m => { if (!mid.has(m.id)) DB.meals.push(m); });
+  const bd = new Set(DB.body.map(b => b.date)); n.body.forEach(b => { if (!bd.has(b.date)) DB.body.push(b); });
   DB = normalize(DB);
 }
 
@@ -1613,7 +1620,9 @@ Object.assign(I18N.en, {
     setTimeout(() => { if (DB.workouts.length > n) start(); }, 150); }, true);
 
   // ---------- 2) โปรแกรมซ้อมสำเร็จรูป ----------
-  const PROG0 = { 'Push': ['Bench Press', 'Overhead Press', 'Incline Dumbbell Press', 'Lateral Raise', 'Triceps Pushdown'],
+  const PROG0 = { 'Reboot A': ['DB Floor Press', 'DB One-Arm Row', 'DB Lateral Raise', 'Goblet Squat', 'Pogo Jumps', 'Plank'],
+    'Reboot B': ['DB Overhead Press', 'Pull-up', 'Biceps Curl', 'Triceps Extension', 'DB Romanian Deadlift', 'Drop Squat', 'Hollow Body Hold'],
+    'Push': ['Bench Press', 'Overhead Press', 'Incline Dumbbell Press', 'Lateral Raise', 'Triceps Pushdown'],
     'Pull': ['Deadlift', 'Pull-up', 'Barbell Row', 'Lat Pulldown', 'Biceps Curl'],
     'Legs': ['Squat', 'Romanian Deadlift', 'Leg Press', 'Lunge', 'Calf Raise'],
     'Upper': ['Bench Press', 'Barbell Row', 'Overhead Press', 'Pull-up', 'Biceps Curl'],
@@ -1675,6 +1684,296 @@ Object.assign(I18N.en, {
     root.appendChild(d); $('#wk-ai-btn', d).addEventListener('click', weeklyAI);
   };
 })();
+
+/* =====================================================================
+   ฟีเจอร์เพิ่มเติม: แผนฟื้นฟู Reboot 15 วัน
+   - การ์ด "วันที่ X/15" บนหน้าวันนี้ + ปุ่มตั้งกิจวัตร 6 อย่างของแผน
+   - โปรแกรม Reboot A/B (อยู่ใน PROG0) + กล่องกฎเหล็กตอนบันทึกเวท
+   - บันทึกน้ำหนักตัว (DB.body) + กราฟในแท็บสถิติ
+   - ไฟล์ปฏิทิน .ics สำหรับเตือนบน iPhone + เตือนในแอปตอนเปิดค้างไว้
+   ค่าตั้งของแผนเก็บใน PREFS.reboot = { start: 'YYYY-MM-DD', off: false }
+   ===================================================================== */
+(function () {
+  const TH = () => LANG === 'th', L = (th, en) => (TH() ? th : en);
+  const RB = {
+    defStart: '2026-11-30', days: 15, liftTime: '17:30', weighTime: '08:05', kcal: 2500, target: [59.5, 60.5],
+    // getDay(): 0 = อาทิตย์ ... 6 = เสาร์
+    week: { 1: 'A', 3: 'B', 6: 'A' },
+    rest: {
+      0: ['พักเต็ม + ชั่งน้ำหนักก่อนกินข้าว', 'Full rest + weigh in before breakfast'],
+      2: ['พักเวท + คลึงลูกเทนนิสที่น่อง 5 นาที', 'No weights + roll calves with a tennis ball 5 min'],
+      4: ['พักเต็ม 100%', 'Full rest day'],
+      5: ['พักเต็ม + ยืดสะโพก/หน้าขาเบา ๆ', 'Full rest + light hip and quad stretches']
+    },
+    items: [
+      { id: 'rb_wake', time: '08:00', emoji: '☀️', slot: 'morning', th: '08:00 ตื่น · เปิดม่านรับแดด · น้ำ 1 แก้วใหญ่', en: '08:00 Wake · sunlight · big glass of water',
+        dTh: 'ปลุกระบบเผาผลาญ ลดอาการหน้ามืดตอนเปลี่ยนท่า', dEn: 'Wakes up your metabolism and cuts dizziness when you stand up' },
+      { id: 'rb_m1', time: '08:20', emoji: '🥪', slot: 'morning', th: '08:20 มื้อเช้า: แซนด์วิช + นมถั่วเหลือง', en: '08:20 Breakfast: sandwich + soy milk',
+        dTh: '~550 kcal · แซนด์วิชเซเว่นไส้แน่น + นมถั่วเหลืองกล่องใหญ่ กินระหว่างเดินไปเรียน', dEn: '~550 kcal · filling 7-Eleven sandwich + large soy milk, eat on the way to class' },
+      { id: 'rb_m2', time: '12:00', emoji: '🍛', slot: 'afternoon', th: '12:00 มื้อเที่ยง: กับข้าวเนื้อสัตว์ 2 อย่าง', en: '12:00 Lunch: rice + two protein dishes',
+        dTh: '~750 kcal · เช่น กะเพราหมูสับไข่ดาว 2 ฟอง หรือข้าวมันไก่พิเศษ', dEn: '~750 kcal · e.g. basil pork with 2 fried eggs, or large chicken rice' },
+      { id: 'rb_m3', time: '16:30', emoji: '🍌', slot: 'afternoon', th: '16:30 กล้วย + ขนมปัง (เติมพลังก่อนซ้อม)', en: '16:30 Banana + bread (pre-workout fuel)',
+        dTh: '~450 kcal · กล้วยหอม 1–2 ลูก + ขนมปังโฮลวีต 2 แผ่น กันหน้ามืด/ขาหน่วง', dEn: '~450 kcal · 1–2 bananas + 2 slices wholewheat bread, stops dizziness and heavy legs' },
+      { id: 'rb_m4', time: '19:30', emoji: '🍚', slot: 'evening', th: '19:30 มื้อเย็น + โปรตีน + ครีเอทีน 5 g', en: '19:30 Dinner + protein + creatine 5 g',
+        dTh: '~800 kcal · ข้าว 2–3 ทัพพี + โปรตีน · Soy Protein 1.5–2 สกู๊ป + ครีเอทีน 5 g + วิตามินซี', dEn: '~800 kcal · 2–3 scoops rice + protein · soy protein 1.5–2 scoops + creatine 5 g + vitamin C' },
+      { id: 'rb_sleep', time: '23:00', emoji: '😴', slot: 'evening', th: '23:00 ซิงค์ · วางจอ · หลับก่อนเที่ยงคืน', en: '23:00 Zinc · screens off · asleep before midnight',
+        dTh: 'ซิงค์ 1 เม็ด · งดมือถือ/คอม 30 นาทีก่อนนอน · ตื่น 08:00', dEn: '1 zinc tablet · no phone or computer 30 min before bed · up at 08:00' }
+    ]
+  };
+
+  /* ---------- วันที่ของแผน ---------- */
+  const cfg = () => (PREFS.reboot && typeof PREFS.reboot === 'object' ? PREFS.reboot : (PREFS.reboot = {}));
+  const start = () => (/^\d{4}-\d{2}-\d{2}$/.test(cfg().start || '') ? cfg().start : RB.defStart);
+  const on = () => !cfg().off;
+  const endDay = () => addDays(start(), RB.days - 1);
+  const dayNo = d => daysBetween(start(), d) + 1;
+  const inPlan = d => d >= start() && d <= endDay();
+  const planOf = d => RB.week[pdate(d).getDay()] || null;
+  const mins = hm => { const [h, m] = hm.split(':').map(Number); return h * 60 + m; };
+  const rbHabits = () => RB.items.map(i => habitById(i.id)).filter(h => h && !h.archived);
+  const body = () => (Array.isArray(DB.body) ? DB.body : (DB.body = []));
+  const kgTxt = v => nfmt(v, 1) + ' ' + L('กก.', 'kg');
+
+  /* ---------- สไตล์ของบล็อกนี้ ---------- */
+  const st = document.createElement('style');
+  st.textContent = `
+.rb{margin:0 0 18px}
+.rb-h{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.rb-h h2{font-size:16px;font-weight:500;flex:1;min-width:0}
+.rb-bar{height:8px;border-radius:99px;background:var(--surface-2);overflow:hidden;margin:14px 0 6px}
+.rb-bar i{display:block;height:100%;background:var(--accent);border-radius:99px;transition:width .4s var(--ease,ease)}
+.rb-box{margin-top:12px;padding:12px 14px;border-radius:16px;background:var(--surface-2);display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.rb-box .grow{flex:1;min-width:150px}
+.rb-box b{font-weight:500}
+.rb-box p{font-size:13px;color:var(--dim);margin-top:2px}
+.rb-in{width:112px;height:40px;padding:0 12px;border-radius:12px;border:1px solid var(--line-strong);background:var(--raise,var(--surface));color:var(--text);font:inherit}
+.rb-note{margin-top:10px;font-size:13px;color:var(--dim);line-height:1.5}
+.rb .btn,.rb-rules .btn,#sec-reboot .btn{padding:8px 16px}
+.rb-acts{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
+.rb-rules{margin-bottom:18px;font-size:13.5px;line-height:1.6}
+.rb-rules b{font-weight:500}
+.rb-remind{cursor:pointer;max-width:min(92vw,420px)}
+.rb-chart{width:100%;height:auto;display:block;margin-top:12px}
+.rb-chart text{font-size:10px;fill:var(--dim)}
+#sec-reboot input[type=date]{height:40px;padding:0 12px;border-radius:12px;border:1px solid var(--line-strong);background:var(--surface-2);color:var(--text);font:inherit;margin:4px 0 10px}
+`;
+  document.head.appendChild(st);
+
+  /* ---------- 1) ตั้งกิจวัตรของแผน (กดซ้ำได้ ไม่สร้างซ้ำ) ---------- */
+  function setupHabits() {
+    let added = 0; const created = todayKey() < start() ? todayKey() : start();
+    RB.items.forEach(it => {
+      const h = habitById(it.id);
+      if (h) { if (h.archived) { h.archived = false; h.archivedAt = null; added++; } return; }
+      DB.habits.push({ id: it.id, name: L(it.th, it.en), emoji: it.emoji, type: 'daily', target: 7, slot: it.slot, linkWorkout: false,
+        archived: false, archivedAt: null, createdAt: created, order: DB.habits.length });
+      added++;
+    });
+    let kcal = false; if (!(DB.goalKcal >= RB.kcal)) { DB.goalKcal = RB.kcal; kcal = true; }
+    save(); renderAll();
+    toast(added || kcal ? L(`ตั้งกิจวัตรแล้ว ${added} อย่าง${kcal ? ' · เป้า 2,500 kcal' : ''}`, `Added ${added} habits${kcal ? ' · goal 2,500 kcal' : ''}`) : L('ตั้งไว้ครบแล้ว', 'Already set up'), 'ok');
+  }
+
+  /* ---------- 2) น้ำหนักตัว ---------- */
+  function setWeight(day, raw) {
+    const kg = Math.round(parseFloat(String(raw).replace(',', '.')) * 10) / 10;
+    if (!(kg >= 25 && kg <= 250)) { toast(L('ใส่น้ำหนักระหว่าง 25–250 กก.', 'Enter a weight between 25 and 250 kg'), 'bad'); return false; }
+    const b = body().filter(x => x.date !== day); b.push({ date: day, kg }); b.sort((a, c) => a.date.localeCompare(c.date)); DB.body = b;
+    save(); toast(L('บันทึกน้ำหนัก ', 'Saved weight ') + kgTxt(kg), 'ok'); return true;
+  }
+
+  /* ---------- 3) การ์ดบนหน้าวันนี้ ---------- */
+  function nextItem(d) {
+    if (d !== todayKey() || !inPlan(d)) return null;
+    const n = new Date(), m = n.getHours() * 60 + n.getMinutes();
+    return RB.items.find(it => mins(it.time) >= m - 30 && !isDone(d, it.id)) || null;
+  }
+  function phaseStats(upTo) {
+    const hs = rbHabits(); let done = 0, total = 0;
+    for (let d = start(); d <= upTo && d <= endDay(); d = addDays(d, 1)) hs.forEach(h => { total++; if (isDone(d, h.id)) done++; });
+    return { done, total, pct: total ? Math.round(done / total * 100) : 0 };
+  }
+  function planLine(d) {
+    const p = planOf(d), wd = pdate(d).getDay();
+    if (p) return `<div class="grow"><b>🏋️ ${esc(L('วันนี้: Workout ', 'Today: Workout ') + p)} · ${RB.liftTime}</b><p>${esc(p === 'A'
+      ? L('อก/หลัง/ไหล่ + ขาเบา' + (wd === 6 ? ' · เสาร์ใส่ท่าขาเต็มที่' : ' · ถ้าเย็นนี้เล่นบาส ข้ามท่าขา'), 'Chest/back/shoulders + light legs' + (wd === 6 ? ' · Saturday: full leg work' : ' · skip legs if you play basketball tonight'))
+      : L('ไหล่/ดึงข้อ/แขน + หลังขาเบา · ถ้าเย็นนี้เล่นบาส ข้ามท่าขา', 'Shoulders/pull-ups/arms + light hamstrings · skip legs if you play basketball tonight'))}</p></div>
+      <button class="btn" type="button" data-rb="lift" data-p="${p}">${esc(L('เปิดโปรแกรม ', 'Open program ') + p)}</button>`;
+    const r = RB.rest[wd] || RB.rest[4];
+    return `<div class="grow"><b>🛌 ${esc(L(r[0], r[1]))}</b><p>${esc(L('ไม่ยกเวท แต่ยังกิน 4 มื้อ + ครีเอทีนเหมือนเดิม', 'No weights, but keep the 4 meals and creatine'))}</p></div>`;
+  }
+  function cardHTML() {
+    const today = todayKey(), s = start(), e = endDay(), n = dayNo(today), missing = RB.items.length - rbHabits().length;
+    const fd = (d, o) => esc(fmtDate(d, o || { weekday: 'short', day: 'numeric', month: 'short' }));
+    const b = body(), last = b[b.length - 1], first = b[0], todayW = b.find(x => x.date === today), isSun = pdate(today).getDay() === 0;
+    let badge, prog = '', main = '';
+    if (today < s) {
+      badge = L('เริ่ม ', 'Starts ') + fmtDate(s, { weekday: 'short', day: 'numeric', month: 'short' });
+      main = `<div class="rb-box"><div class="grow"><b>⏳ ${esc(L(`อีก ${daysBetween(today, s)} วันเริ่มแผน`, `${daysBetween(today, s)} days to go`))}</b><p>${esc(L('วันนี้ลองกินมื้อเช้าตามแผนดูก่อนได้ และกดตั้งกิจวัตรด้านล่าง', 'Try the breakfast today and set up the habits below'))}</p></div></div>`;
+    } else if (today > e) {
+      const ps = phaseStats(e); badge = L('ครบ 15 วันแล้ว', 'All 15 days done');
+      prog = `<div class="rb-bar"><i style="width:${ps.pct}%"></i></div><p class="dimtxt tiny">${esc(L(`ทำครบ ${ps.pct}% (${ps.done}/${ps.total} รายการ)`, `${ps.pct}% done (${ps.done}/${ps.total} ticks)`))}</p>`;
+      main = `<div class="rb-box"><div class="grow"><b>🎉 ${esc(L('ผ่านเฟสฟื้นฟูแล้ว', 'Recovery phase complete'))}</b><p>${esc(first && last && first.date !== last.date
+        ? L(`น้ำหนัก ${kgTxt(first.kg)} → ${kgTxt(last.kg)}`, `Weight ${kgTxt(first.kg)} → ${kgTxt(last.kg)}`)
+        : L('ชั่งน้ำหนักแล้วบันทึกไว้ เพื่อเทียบกับตอนเริ่ม', 'Log your weight to compare with the start'))} · ${esc(L('ถึงเวลาขยับไปเฟส Hypertrophy เต็มรูปแบบ', 'Time to move on to full hypertrophy training'))}</p></div></div>`;
+    } else {
+      const ps = phaseStats(today); badge = L(`วันที่ ${n}/${RB.days}`, `Day ${n}/${RB.days}`);
+      const nx = nextItem(today);
+      prog = `<div class="rb-bar"><i style="width:${Math.round(n / RB.days * 100)}%"></i></div><p class="dimtxt tiny">${fd(s)} – ${fd(e)} · ${esc(L(`ทำตามแผนแล้ว ${ps.pct}%`, `${ps.pct}% on plan so far`))}</p>`;
+      main = `<div class="rb-box">${planLine(today)}</div>` +
+        (nx ? `<div class="rb-box"><div class="grow"><b>${esc(nx.emoji + ' ' + L('ถัดไป ', 'Next ') + L(nx.th, nx.en))}</b><p>${esc(L(nx.dTh, nx.dEn))}</p></div></div>` : '') +
+        (n <= 4 ? `<p class="rb-note">💡 ${esc(L('3–4 วันแรก ถ้ากินแล้วแน่นท้อง ลดข้าวลงครึ่งหนึ่งก่อน แล้วค่อยกินเต็มสูตรวันที่ 5', 'First 3–4 days: if you feel too full, halve the rice and go full size from day 5'))}</p>` : '');
+    }
+    const wInfo = last ? L(`ล่าสุด ${kgTxt(last.kg)} (${fmtDate(last.date, { day: 'numeric', month: 'short' })})`, `Last ${kgTxt(last.kg)} (${fmtDate(last.date, { day: 'numeric', month: 'short' })})`) +
+      (first && first.date !== last.date ? ` · ${last.kg - first.kg >= 0 ? '+' : ''}${nfmt(last.kg - first.kg, 1)} ${L('จากครั้งแรก', 'since first')}` : '') : L('ยังไม่มีบันทึก', 'No entries yet');
+    const weigh = `<div class="rb-box"><div class="grow"><b>⚖️ ${esc(isSun ? L('วันอาทิตย์: ชั่งน้ำหนักก่อนกินข้าว', 'Sunday: weigh in before breakfast') : L('น้ำหนักตัว', 'Body weight'))}</b><p>${esc(wInfo)} · ${esc(L('เป้า', 'Target'))} ${RB.target[0]}–${RB.target[1]}</p></div>
+      <input class="rb-in" type="number" inputmode="decimal" step="0.1" min="25" max="250" placeholder="${esc(L('กก.', 'kg'))}" value="${todayW ? todayW.kg : ''}" data-rb-w>
+      <button class="btn ghost" type="button" data-rb="weigh">${esc(L('บันทึก', 'Save'))}</button></div>`;
+    const acts = `<div class="rb-acts">${missing ? `<button class="btn" type="button" data-rb="setup">${esc(L(`ตั้งกิจวัตรของแผน (${missing}) + เป้า 2,500 kcal`, `Add plan habits (${missing}) + 2,500 kcal goal`))}</button>` : ''}
+      <button class="btn ghost" type="button" data-rb="ics">📅 ${esc(L('เพิ่มเตือนลงปฏิทิน iPhone', 'Add reminders to Calendar'))}</button></div>`;
+    return `<div class="rb-h"><h2>🔄 Reboot 15 ${esc(L('วัน', 'days'))}</h2><span class="badge${today >= s && today <= e ? ' ok' : ''}">${esc(badge)}</span></div>${prog}${main}${weigh}${acts}`;
+  }
+  function onCard(e) {
+    const btn = e.target.closest('[data-rb]'); if (!btn) return; const a = btn.dataset.rb;
+    if (a === 'setup') return setupHabits();
+    if (a === 'ics') return downloadICS();
+    if (a === 'lift') { UI.progSel = 'Reboot ' + btn.dataset.p; UI.wkTab = 'log'; UI.form = newForm(todayKey()); return setTab('workout'); }
+    if (a === 'weigh') { const inp = $('[data-rb-w]', e.currentTarget); if (inp && setWeight(todayKey(), inp.value)) renderAll(); }
+  }
+  const _rt = VIEWS.today;
+  VIEWS.today = renderToday = function () {
+    _rt(); if (!on()) return;
+    const root = $('#view-today'), anchor = $('.weekstrip', root); if (!root) return;
+    const el = document.createElement('div'); el.className = 'panel pad rb'; el.innerHTML = cardHTML();
+    el.addEventListener('click', onCard);
+    el.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.matches('[data-rb-w]')) { e.preventDefault(); if (setWeight(todayKey(), e.target.value)) renderAll(); } });
+    if (anchor) anchor.insertAdjacentElement('afterend', el); else root.prepend(el);
+  };
+
+  /* ---------- 4) หน้าออกกำลังกาย: เลือกโปรแกรมของวันให้อัตโนมัติ + กฎเหล็ก ---------- */
+  const _st = setTab;
+  setTab = function (tab) {
+    if (tab === 'workout' && on() && !UI.progSel) { const d = UI.form ? UI.form.date : todayKey(), p = planOf(d); if (p && inPlan(d)) UI.progSel = 'Reboot ' + p; }
+    return _st(tab);
+  };
+  const _rwb = renderWorkoutBody;
+  renderWorkoutBody = function () {
+    _rwb(); if (!on() || UI.wkTab !== 'log') return;
+    const b = $('#wk-body'); if (!b) return; const d = UI.form ? UI.form.date : todayKey();
+    if (!/^Reboot /.test(UI.progSel || '') && !(inPlan(d) && planOf(d))) return;
+    b.insertAdjacentHTML('afterbegin', `<div class="panel pad rb-rules"><b>🛡️ ${esc(L('กฎเหล็ก Reboot', 'Reboot rules'))}</b><br>${esc(L(
+      'แอร์ 27° + จ่อพัดลม · พัก 90–120 วิ · ห้ามกลั้นหายใจตอนออกแรง · เริ่มดัมเบลข้างละ 6–8 กก. (Lateral Raise 3–5 กก., ท่าขา 5–6 กก.) อย่าเพิ่งฝืน 12–20 กก. · ถ้าเย็นนี้เล่นบาส ข้ามท่าขา · ท่าแบบจับเวลา (Pogo, Plank, Hollow) ใส่ “วินาที” ในช่องครั้ง',
+      'AC 27° + fan · rest 90–120 s · never hold your breath · start dumbbells at 6–8 kg each (lateral raise 3–5 kg, legs 5–6 kg), not 12–20 kg yet · skip legs if you play basketball tonight · timed moves (Pogo, Plank, Hollow): enter seconds as reps'))}</div>`);
+  };
+
+  /* ---------- 5) กราฟน้ำหนักในแท็บสถิติ ---------- */
+  function weightSVG(pts) {
+    const W = 340, H = 160, pl = 34, pr = 12, pt = 12, pb = 24, ys = pts.map(p => p.kg).concat(RB.target);
+    const mn = Math.floor(Math.min(...ys) - 0.5), mx = Math.ceil(Math.max(...ys) + 0.5), d0 = pts[0].date, span = Math.max(1, daysBetween(d0, pts[pts.length - 1].date));
+    const X = d => pl + (W - pl - pr) * (pts.length === 1 ? 0.5 : daysBetween(d0, d) / span), Y = v => pt + (H - pt - pb) * (mx - v) / (mx - mn);
+    const step = mx - mn > 8 ? 2 : 1; let g = '';
+    for (let v = mn; v <= mx; v += step) g += `<line x1="${pl}" x2="${W - pr}" y1="${Y(v).toFixed(1)}" y2="${Y(v).toFixed(1)}" stroke="var(--line)" stroke-width="1"/><text x="${pl - 6}" y="${(Y(v) + 3.5).toFixed(1)}" text-anchor="end">${v}</text>`;
+    const band = `<rect x="${pl}" width="${W - pl - pr}" y="${Y(RB.target[1]).toFixed(1)}" height="${(Y(RB.target[0]) - Y(RB.target[1])).toFixed(1)}" fill="var(--accent)" opacity=".13" rx="4"/>`;
+    const line = pts.length > 1 ? `<polyline fill="none" stroke="var(--accent)" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" points="${pts.map(p => X(p.date).toFixed(1) + ',' + Y(p.kg).toFixed(1)).join(' ')}"/>` : '';
+    const dots = pts.map(p => `<circle cx="${X(p.date).toFixed(1)}" cy="${Y(p.kg).toFixed(1)}" r="3.6" fill="var(--accent)"><title>${esc(p.date)}: ${p.kg}</title></circle>`).join('');
+    const lab = (p, anc) => `<text x="${X(p.date).toFixed(1)}" y="${H - 6}" text-anchor="${anc}">${esc(fmtDate(p.date, { day: 'numeric', month: 'short' }))}</text>`;
+    return `<svg class="rb-chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(L('กราฟน้ำหนักตัว', 'Body weight chart'))}">${g}${band}${line}${dots}${lab(pts[0], pts.length > 1 ? 'start' : 'middle')}${pts.length > 1 ? lab(pts[pts.length - 1], 'end') : ''}</svg>`;
+  }
+  const _rs = VIEWS.stats;
+  VIEWS.stats = renderStats = function () {
+    _rs(); const root = $('#view-stats'); if (!root || $('#rb-weight', root)) return;
+    const b = body(); if (!b.length && !on()) return;
+    const d = document.createElement('div'); d.id = 'rb-weight'; d.className = 'panel pad'; d.style.marginTop = '18px';
+    const first = b[0], last = b[b.length - 1];
+    d.innerHTML = `<h2 style="font-size:16px;font-weight:500">⚖️ ${esc(L('น้ำหนักตัว', 'Body weight'))}</h2><p class="sub" style="margin:4px 0 0">${esc(b.length
+      ? L(`${b.length} ครั้ง · ล่าสุด ${kgTxt(last.kg)}`, `${b.length} entries · latest ${kgTxt(last.kg)}`) + (b.length > 1 ? ` · ${last.kg - first.kg >= 0 ? '+' : ''}${nfmt(last.kg - first.kg, 1)} ${L('กก. จากครั้งแรก', 'kg since first')}` : '') + ` · ${L('แถบสี = เป้า', 'band = target')} ${RB.target[0]}–${RB.target[1]}`
+      : L('ยังไม่มีข้อมูล บันทึกน้ำหนักได้ที่การ์ด Reboot บนหน้าวันนี้', 'No entries yet. Log your weight on the Reboot card in Today.'))}</p>${b.length ? weightSVG(b) : ''}`;
+    const ai = $('#wk-ai', root); if (ai) root.insertBefore(d, ai); else root.appendChild(d);
+  };
+
+  /* ---------- 6) ไฟล์ปฏิทิน .ics (เวลาไทย UTC+7) ---------- */
+  function icsText() {
+    const enc = new TextEncoder();
+    const fold = line => { if (enc.encode(line).length <= 75) return line; let out = '', cur = '', len = 0, lim = 75;
+      for (const ch of line) { const n = enc.encode(ch).length; if (len + n > lim) { out += cur + '\r\n '; cur = ''; len = 0; lim = 74; } cur += ch; len += n; } return out + cur; };
+    const tx = s => String(s).replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\n/g, '\\n');
+    const utc = (d, hm, add = 0) => { const [y, mo, da] = d.split('-').map(Number), m = mins(hm) + add;
+      return new Date(Date.UTC(y, mo - 1, da, 0, m - 7 * 60)).toISOString().replace(/[-:]/g, '').slice(0, 15) + 'Z'; };
+    const stamp = new Date().toISOString().replace(/[-:]/g, '').slice(0, 15) + 'Z';
+    const out = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Cadence//Reboot 15//TH', 'CALSCALE:GREGORIAN', 'METHOD:PUBLISH', 'X-WR-CALNAME:Cadence Reboot', 'X-WR-TIMEZONE:Asia/Bangkok'];
+    const ev = (d, key, hm, dur, sum, desc) => out.push('BEGIN:VEVENT', `UID:rb-${d}-${key}@cadence`, `DTSTAMP:${stamp}`, `DTSTART:${utc(d, hm)}`, `DTEND:${utc(d, hm, dur)}`,
+      'SUMMARY:' + tx(sum), 'DESCRIPTION:' + tx(desc), 'BEGIN:VALARM', 'ACTION:DISPLAY', 'DESCRIPTION:' + tx(sum), 'TRIGGER:PT0S', 'END:VALARM', 'END:VEVENT');
+    let n = 0; const from = todayKey() > start() ? todayKey() : start();
+    for (let d = from; d <= endDay(); d = addDays(d, 1)) {
+      const p = planOf(d), wd = pdate(d).getDay();
+      if (wd === 0) { ev(d, 'weigh', RB.weighTime, 10, L('⚖️ ชั่งน้ำหนักก่อนกินข้าว', '⚖️ Weigh in before breakfast'), L('บันทึกในการ์ด Reboot ของแอป Cadence', 'Log it on the Reboot card in Cadence')); n++; }
+      RB.items.forEach(it => { ev(d, it.id, it.time, 15, it.emoji + ' ' + L(it.th, it.en), L(it.dTh, it.dEn)); n++; });
+      if (p) { ev(d, 'lift', RB.liftTime, 60, `🏋️ Workout ${p} · Reboot`, L('เปิด Cadence → ออกกำลังกาย → โปรแกรม Reboot ', 'Open Cadence → Workout → Reboot ') + p + L(' · แอร์ 27° + พัดลม · พัก 90–120 วิ', ' · AC 27° + fan · rest 90–120 s')); n++; }
+    }
+    out.push('END:VCALENDAR');
+    return { text: out.map(fold).join('\r\n') + '\r\n', n };
+  }
+  function downloadICS() {
+    const { text, n } = icsText();
+    if (!n) return toast(L('แผนจบไปแล้ว ไม่มีวันให้เตือน', 'The plan has ended, nothing to remind'), 'bad');
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type: 'text/calendar;charset=utf-8' }));
+    a.download = 'cadence-reboot-15.ics'; document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1500);
+    toast(L(`สร้างไฟล์ปฏิทิน ${n} รายการแล้ว เปิดไฟล์แล้วกด “เพิ่มทั้งหมด”`, `Calendar file with ${n} events ready. Open it and tap “Add All”`), 'ok');
+  }
+  window.cadenceRebootICS = () => icsText();   // ไว้ทดสอบ
+
+  /* ---------- 7) เตือนในแอป (ทำงานเฉพาะตอนเปิดแอปอยู่) ---------- */
+  const FIRED = 'cadence:rbFired';
+  function remind(text) {
+    const el = document.createElement('div'); el.className = 'toast ok rb-remind'; el.textContent = '⏰ ' + text + L(' (แตะเพื่อปิด)', ' (tap to close)');
+    el.addEventListener('click', () => el.remove()); $('#toasts').appendChild(el); setTimeout(() => el.remove(), 60000);
+    try { navigator.vibrate && navigator.vibrate([200, 100, 200]); } catch (e) {}
+    try {
+      if (window.Notification && Notification.permission === 'granted') {
+        if (navigator.serviceWorker && navigator.serviceWorker.controller) navigator.serviceWorker.ready.then(r => r.showNotification('Cadence', { body: text, tag: 'rb', icon: 'icons/icon-192.png' })).catch(() => {});
+        else new Notification('Cadence', { body: text, icon: 'icons/icon-192.png' });
+      }
+    } catch (e) {}
+  }
+  function checkRemind() {
+    if (!on()) return; const now = new Date(), d = dkey(now); if (!inPlan(d)) return;
+    const m = now.getHours() * 60 + now.getMinutes(); let f = lsGet(FIRED, {}); if (!f || f.d !== d || !Array.isArray(f.ids)) f = { d, ids: [] };
+    const list = RB.items.map(it => ({ id: it.id, time: it.time, text: it.emoji + ' ' + L(it.th, it.en), done: () => isDone(d, it.id) }));
+    const p = planOf(d); if (p) list.push({ id: 'lift', time: RB.liftTime, text: `🏋️ ${RB.liftTime} Workout ${p}`, done: () => DB.workouts.some(w => w.date === d) });
+    if (now.getDay() === 0) list.push({ id: 'weigh', time: RB.weighTime, text: L('⚖️ ชั่งน้ำหนักก่อนกินข้าว', '⚖️ Weigh in before breakfast'), done: () => body().some(b => b.date === d) });
+    let changed = false;
+    list.forEach(x => { const t0 = mins(x.time); if (m < t0 || m > t0 + 15 || f.ids.includes(x.id)) return; f.ids.push(x.id); changed = true; if (!x.done()) remind(x.text); });
+    if (changed) lsSet(FIRED, f);
+  }
+  setInterval(checkRemind, 30000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) setTimeout(checkRemind, 400); });
+  setTimeout(checkRemind, 1500);
+
+  /* ---------- 8) ส่วนตั้งค่าในลิ้นชัก ---------- */
+  function drawerHTML() {
+    const np = window.Notification ? Notification.permission : 'unsupported';
+    return `<h3>🔄 ${esc(L('แผน Reboot 15 วัน', 'Reboot 15-day plan'))}</h3><p class="sub">${esc(L('วันเริ่มของแผน (วันที่ 1)', 'Plan start date (day 1)'))}</p>
+      <input type="date" id="rb-start" value="${start()}">
+      <div class="opt-row" style="margin-bottom:10px"><div><b style="font-weight:500">${esc(L('แสดงการ์ด Reboot', 'Show the Reboot card'))}</b><p>${esc(L('ปิดได้เมื่อจบแผน ข้อมูลไม่หาย', 'Turn off after the plan; nothing is deleted'))}</p></div><label class="switch"><input type="checkbox" id="rb-on" ${on() ? 'checked' : ''}><span class="tr"></span></label></div>
+      <button class="btn block" type="button" id="rb-ics">📅 ${esc(L('ดาวน์โหลดไฟล์ปฏิทิน (.ics)', 'Download calendar file (.ics)'))}</button>
+      ${np === 'default' ? `<button class="btn ghost block" type="button" id="rb-notif">🔔 ${esc(L('อนุญาตการแจ้งเตือน', 'Allow notifications'))}</button>` : ''}
+      <p class="note">${esc(L('iPhone: เปิดแอปนี้ใน Safari กดดาวน์โหลดไฟล์ปฏิทิน แล้วกด “เพิ่มทั้งหมด” ปฏิทินจะเตือนทุกมื้อ/นอน/เวทแม้ไม่ได้เปิดแอป ส่วนเตือนในแอปเด้งเฉพาะตอนเปิดแอปอยู่',
+        'iPhone: open this app in Safari, download the calendar file and tap “Add All”. Calendar then reminds you of every meal, bedtime and workout even when the app is closed. In-app reminders only show while the app is open.'))}${np === 'granted' ? ' · ' + esc(L('แจ้งเตือนเบราว์เซอร์: เปิดอยู่', 'Browser notifications: on')) : ''}</p>`;
+  }
+  function buildDrawer() {
+    let sec = $('#sec-reboot');
+    if (!sec) { sec = document.createElement('section'); sec.id = 'sec-reboot'; const data = $('#btn-export') && $('#btn-export').closest('section'); if (data) data.before(sec); else { const db = $('#drawer .db'); if (!db) return; db.appendChild(sec); } }
+    sec.innerHTML = drawerHTML();
+    $('#rb-start', sec).addEventListener('change', e => { if (/^\d{4}-\d{2}-\d{2}$/.test(e.target.value)) { cfg().start = e.target.value; savePrefs(); renderAll(); toast(L('เปลี่ยนวันเริ่มแล้ว', 'Start date changed'), 'ok'); } });
+    $('#rb-on', sec).addEventListener('change', e => { cfg().off = !e.target.checked; savePrefs(); renderAll(); });
+    $('#rb-ics', sec).addEventListener('click', downloadICS);
+    const nb = $('#rb-notif', sec); if (nb) nb.addEventListener('click', () => { try { Notification.requestPermission().then(buildDrawer); } catch (e) {} });
+  }
+  buildDrawer();
+  const _od = openDrawer; openDrawer = function () { buildDrawer(); return _od(); };
+  const _sl = setLang; setLang = function (l) { const r = _sl(l); buildDrawer(); return r; };
+})();
+
 init();
 // ปิดการซูมบน iOS Safari (iOS ไม่สนใจ user-scalable=no)
 ['gesturestart','gesturechange','gestureend'].forEach(ev => document.addEventListener(ev, e => e.preventDefault(), { passive: false }));

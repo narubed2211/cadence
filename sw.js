@@ -1,8 +1,9 @@
 /* Service Worker ของ Cadence: ทำให้เปิดแอปได้ออฟไลน์
    เปลี่ยนเลขเวอร์ชันของ CACHE ทุกครั้งที่แก้ไฟล์ เพื่อให้เครื่องผู้ใช้ดึงของใหม่ */
-const CACHE = 'cadence-v8';
+const CACHE = 'cadence-v9';
 const FONTS = 'cadence-fonts-v1';
-const SHELL = ['./', './index.html', './manifest.webmanifest', './icons/icon.svg', './icons/icon-192.png', './icons/icon-512.png', './icons/apple-touch-icon.png'];
+// ใส่เฉพาะไฟล์ที่มีอยู่จริง ถ้ามีไฟล์ไหนหาไม่เจอ addAll จะล้มทั้งชุดและแอปจะไม่ทำงานออฟไลน์
+const SHELL = ['./', './index.html', './manifest.webmanifest', './icons/icon-192.png', './icons/apple-touch-icon.png'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));
